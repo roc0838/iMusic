@@ -15,14 +15,16 @@ import SwiftUI
 /// Checks reuse `LXUserAPIService.checkSource`, which runs each source in an
 /// isolated JavaScript context, so playback and the shared source context are
 /// never disturbed.
+/// Public because the app-shell target (KumoneIOSApp) schedules the nightly
+/// run from its BGAppRefresh handler; everything else stays internal.
 @MainActor
-final class LXSourceHealthMonitor: ObservableObject {
-    static let shared = LXSourceHealthMonitor()
+public final class LXSourceHealthMonitor: ObservableObject {
+    public static let shared = LXSourceHealthMonitor()
 
     /// Local hour the daily check is anchored to. iOS cannot wake the app at
     /// an exact wall-clock time, so both the background window and the
     /// foreground catch-up treat ">= 03:00, not checked since" as due.
-    static let autoCheckHour = 3
+    public static let autoCheckHour = 3
 
     enum Status: String, Codable {
         case available
@@ -130,7 +132,7 @@ final class LXSourceHealthMonitor: ObservableObject {
 
     /// Seconds until the next 03:00, clamped to at least 15 minutes so the
     /// BGTaskScheduler request is never rejected for being in the past.
-    static func secondsUntilNextAnchor(from date: Date = Date()) -> TimeInterval {
+    public static func secondsUntilNextAnchor(from date: Date = Date()) -> TimeInterval {
         let last = lastAnchor(after: date)
         let next = last.addingTimeInterval(24 * 60 * 60)
         return max(15 * 60, next.timeIntervalSince(date))
@@ -145,7 +147,7 @@ final class LXSourceHealthMonitor: ObservableObject {
 
     /// Entry point for the foreground catch-up and the background window.
     /// Runs only when the daily check is due, never concurrently.
-    func runIfDue(trigger: String = "auto", budget: TimeInterval? = nil) async {
+    public func runIfDue(trigger: String = "auto", budget: TimeInterval? = nil) async {
         guard isDueForDailyCheck() else { return }
         await runHealthCheck(trigger: trigger, budget: budget ?? backgroundTotalBudget)
     }
