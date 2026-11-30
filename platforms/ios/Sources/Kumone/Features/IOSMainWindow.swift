@@ -124,6 +124,12 @@ public struct IOSMainWindow: View {
                     await LXSyncService.shared.reconnectIfConfigured()
                     DiagnosticLogger.shared.info("前台刷新完成", category: "startup")
                 }
+                // iOS cannot wake the app at exactly 03:00. When the nightly
+                // source health check was missed (no background window fired),
+                // catch up on the first foreground after the anchor time.
+                Task { @MainActor in
+                    await LXSourceHealthMonitor.shared.runIfDue(trigger: "auto", budget: 300)
+                }
             }
             .onChange(of: router.pending) { _, request in
                 guard let request else { return }

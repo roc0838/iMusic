@@ -21,6 +21,7 @@ struct LXSourceManagerView: View {
     @State private var sourceCheckTask: Task<Void, Never>?
     @State private var sourceCheckResults: [String: LXUserAPIService.SourceCheckResult] = [:]
     @State private var expandedSourceIDs: Set<String> = []
+    @StateObject private var healthMonitor = LXSourceHealthMonitor.shared
 
     var body: some View {
         content
@@ -95,6 +96,7 @@ struct LXSourceManagerView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 managerHeader
+                healthSection
                 sourceListSection
                 importSection
                 statusSection
@@ -105,6 +107,81 @@ struct LXSourceManagerView: View {
         }
         .scrollIndicators(.hidden)
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
+    }
+
+    /// Daily health-check dashboard. The monitor keeps per-source records in
+    /// UserDefaults, so the last nightly result is visible without running
+    /// anything here.
+    private var healthSection: some View {
+        glassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                cardTitle("音源自动体检", systemImage: "stethoscope")
+
+                if let summary = healthMonitor.lastSummary {
+                    HStack(spacing: 8) {
+                        Image(systemName: summary.failedCount == 0
+                              ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(summary.failedCount == 0 ? .green : .orange)
+                        Text(Self.summaryText(for: summary))
+                            .font(.subheadline.weight(.medium))
+                    }
+                } else {
+                    Text("尚未体检。开启后每天凌晨 3 点自动检测所有已启用音源。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                if healthMonitor.isRunning {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(healthMonitor.progressText.isEmpty ? "体检进行中…" : healthMonitor.progressText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle("每天凌晨 3 点自动检测", isOn: $healthMonitor.autoCheckEnabled)
+                    .font(.caption)
+                    .tint(Theme.accent)
+                Toggle("失败的音源自动移到最后", isOn: $healthMonitor.autoDemoteEnabled)
+                    .font(.caption)
+                    .tint(Theme.accent)
+                Toggle("连续 3 次失败自动禁用", isOn: $healthMonitor.autoDisableEnabled)
+                    .font(.caption)
+                    .tint(Theme.accent)
+
+                Button {
+                    Task { @MainActor in
+                        await healthMonitor.runHealthCheck(trigger: "manual")
+                    }
+                } label: {
+                    if healthMonitor.isRunning {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                    } else {
+                        Label("立即体检全部音源", systemImage: "checkmark.seal")
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(healthMonitor.isRunning || lxStore.playbackSources.isEmpty)
+
+                Text("体检会为每个音源请求一次公开歌曲的播放地址，在隔离环境中运行，不影响正在播放的音乐。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private static func summaryText(for summary: LXSourceHealthMonitor.Summary) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm"
+        var text = "上次体检 \(formatter.string(from: summary.checkedAt))：可用 \(summary.availableCount)"
+        if summary.failedCount > 0 { text += " · 失败 \(summary.failedCount)" }
+        if summary.skippedCount > 0 { text += " · 跳过 \(summary.skippedCount)" }
+        if summary.adjustedCount > 0 { text += " · 已调整 \(summary.adjustedCount)" }
+        return text
     }
 
     private var managerHeader: some View {
@@ -453,6 +530,24 @@ struct LXSourceManagerView: View {
                 .font(.caption)
                 .foregroundStyle(statusColor(for: result))
                 .padding(.leading, 54)
+            } else if let record = healthMonitor.records[source.id] {
+                // The persisted nightly result: shown until a manual check
+                // replaces it for this source.
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Image(systemName: healthStatusIcon(for: record))
+                        Text(healthStatusText(for: record))
+                    }
+                    .font(.caption)
+                    .foregroundStyle(healthStatusColor(for: record))
+                    if let detail = record.detail, record.status == .unavailable {
+                        Text(detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.leading, 54)
             }
 
             HStack(spacing: 14) {
@@ -758,6 +853,36 @@ struct LXSourceManagerView: View {
         case .unavailable: .red
         case .requiresTrack: .orange
         }
+    }
+
+    private func healthStatusIcon(for record: LXSourceHealthMonitor.Record) -> String {
+        return switch record.status {
+        case .available: "checkmark.circle.fill"
+        case .unavailable: "xmark.circle.fill"
+        case .requiresTrack: "questionmark.circle.fill"
+        case .skipped: "minus.circle.fill"
+        }
+    }
+
+    private func healthStatusColor(for record: LXSourceHealthMonitor.Record) -> Color {
+        return switch record.status {
+        case .available: .green
+        case .unavailable: .red
+        case .requiresTrack, .skipped: .orange
+        }
+    }
+
+    private func healthStatusText(for record: LXSourceHealthMonitor.Record) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm"
+        var text = "\(record.message)（\(formatter.string(from: record.checkedAt))"
+        if record.consecutiveFailures > 1 {
+            text += "，连续失败 \(record.consecutiveFailures)"
+        }
+        text += "）"
+        if record.demoted { text += " 已移到最后" }
+        if record.disabled { text += " 已自动禁用" }
+        return text
     }
 
     private func importClipboard() {

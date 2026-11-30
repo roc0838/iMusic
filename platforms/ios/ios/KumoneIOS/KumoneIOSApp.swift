@@ -86,6 +86,10 @@ final class MoumusicAppDelegate: NSObject, UIApplicationDelegate {
         scheduleProviderRefresh()
         let work = Task { @MainActor in
             await MusicSessionRefreshCoordinator.shared.refreshIfNeeded(force: true)
+            // Best-effort nightly source health check. The window is aligned
+            // to 03:00 and the monitor only runs when the daily check is due;
+            // the budget is small because iOS expires background tasks fast.
+            await LXSourceHealthMonitor.shared.runIfDue(trigger: "auto")
             task.setTaskCompleted(success: true)
             DiagnosticLogger.shared.info("background refresh 完成", category: "background")
         }
@@ -97,7 +101,12 @@ final class MoumusicAppDelegate: NSObject, UIApplicationDelegate {
 
     private func scheduleProviderRefresh() {
         let request = BGAppRefreshTaskRequest(identifier: Self.providerRefreshIdentifier)
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 12 * 60 * 60)
+        // Ask for a window at the next 03:00 anchor so the nightly source
+        // health check can run without the app being open. The session
+        // refresh it also performs is time-independent.
+        request.earliestBeginDate = Date(
+            timeIntervalSinceNow: LXSourceHealthMonitor.secondsUntilNextAnchor()
+        )
         do {
             try BGTaskScheduler.shared.submit(request)
         } catch {

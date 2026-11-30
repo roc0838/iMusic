@@ -273,6 +273,42 @@ final class LXSourceStore: ObservableObject {
         sourceConfigurationDidChange()
     }
 
+    /// Moves a source to the end of the enabled list so healthy sources are
+    /// tried first after a failed health check. If the source is the selected
+    /// one, selection moves to the first remaining enabled source. Returns
+    /// false when there is nothing to change (unknown id, not enabled, or it
+    /// is the only enabled source).
+    @discardableResult
+    func demoteToLast(_ id: String) -> Bool {
+        guard sources.contains(where: { $0.id == id }),
+              enabledIDs.contains(id),
+              enabledIDs.count > 1 else { return false }
+        enabledIDs.removeAll { $0 == id }
+        enabledIDs.append(id)
+        if selectedID == id {
+            selectedID = enabledIDs.first
+            if let selectedID {
+                UserDefaults.standard.set(selectedID, forKey: Self.selectedKey)
+            }
+        }
+        persistEnabled()
+        sourceConfigurationDidChange()
+        return true
+    }
+
+    /// Disables a source automatically after repeated health failures.
+    /// Refuses to disable the selected source or the last enabled source:
+    /// the user's explicit preference is never removed silently.
+    @discardableResult
+    func autoDisableIfAllowed(_ id: String) -> Bool {
+        guard sources.contains(where: { $0.id == id }),
+              enabledIDs.contains(id),
+              selectedID != id,
+              enabledIDs.count > 1 else { return false }
+        setEnabled(id, enabled: false)
+        return true
+    }
+
     func remove(_ source: Source) {
         let previousSelectedID = selectedID
         let sourceExisted = sources.contains { $0.id == source.id }
