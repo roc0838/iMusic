@@ -309,6 +309,33 @@ final class LXSourceStore: ObservableObject {
         return true
     }
 
+    /// Removes several sources in one pass. Used by the manager's select-all
+    /// batch delete: calling `remove` per source rewrote and re-validated the
+    /// whole configuration once per row, which stalls with 70+ sources.
+    func remove(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let existingCount = sources.count
+        sources.removeAll { ids.contains($0.id) }
+        guard sources.count != existingCount else { return }
+
+        enabledIDs.removeAll { ids.contains($0) }
+        if let current = selectedID, ids.contains(current) {
+            selectedID = enabledIDs.first
+        }
+        if let current = selectedID,
+           !sources.contains(where: { $0.id == current }) {
+            selectedID = enabledIDs.first
+        }
+        persist()
+        if let selectedID {
+            UserDefaults.standard.set(selectedID, forKey: Self.selectedKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.selectedKey)
+        }
+        // The playback list changed even if the selection did not.
+        sourceConfigurationDidChange()
+    }
+
     func remove(_ source: Source) {
         let previousSelectedID = selectedID
         let sourceExisted = sources.contains { $0.id == source.id }

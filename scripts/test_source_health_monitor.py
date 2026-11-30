@@ -30,11 +30,64 @@ class SourceHealthMonitorTests(unittest.TestCase):
 
     def test_daily_check_runs_at_most_once_per_anchor(self):
         text = MONITOR.read_text(encoding="utf-8")
-        # The due gate must compare the last auto-run against the most
-        # recent 03:00 anchor, so repeated foreground events cannot re-run
-        # the check all day.
-        self.assertIn('last.trigger == "auto"', text)
-        self.assertIn("last.checkedAt < Self.lastAnchor(after: now)", text)
+        # The due gate must compare the last completed run *and* the last
+        # attempt against the most recent 03:00 anchor, so a cancelled run or
+        # a manual run cannot re-arm the sweep on the next foreground.
+        self.assertIn("let anchor = Self.lastAnchor(after: now)", text)
+        self.assertIn("if let last = lastSummary, last.checkedAt >= anchor { return false }", text)
+        self.assertIn("if let attempted = Self.lastAttemptAt, attempted >= anchor { return false }", text)
+        # 2.1.6's `trigger == "auto"` gate caused the 12:47/12:52/12:54 loop.
+        self.assertNotIn('last.trigger == "auto"', text)
+
+    def test_run_is_suppressed_while_the_source_manager_is_open(self):
+        text = MONITOR.read_text(encoding="utf-8")
+        self.assertIn("guard !isSourceManagerVisible else { return }", text)
+        self.assertIn("isSourceManagerVisible = true", MANAGER.read_text(encoding="utf-8"))
+
+    def test_failures_are_counted_per_calendar_day_not_per_run(self):
+        text = MONITOR.read_text(encoding="utf-8")
+        self.assertIn("var lastFailureDay: String?", text)
+        self.assertIn("if previous?.lastFailureDay != today", text)
+        self.assertIn("static func dayKey(", text)
+        # "Could not verify" must not clear a real failure streak. Look at the
+        # counting switch inside the sweep, not the Status enum mapping.
+        counting = text.split("switch result.status {", 1)[1].split("case .available:", 1)[0]
+        self.assertIn("case .unavailable:", counting)
+        self.assertIn("consecutiveFailures += 1", counting)
+
+    def test_same_day_auto_disables_are_repaired_once(self):
+        text = MONITOR.read_text(encoding="utf-8")
+        self.assertIn("repairSameDayAutoDisablesIfNeeded", text)
+        self.assertIn('"lx.health.repairedSameDayDisables.v1"', text)
+
+    def test_records_are_published_once_per_sweep(self):
+        text = MONITOR.read_text(encoding="utf-8")
+        self.assertIn("var stagedRecords = records", text)
+        self.assertIn("records = stagedRecords", text)
+        # The old per-source publish re-rendered the 71-row list 71 times.
+        self.assertNotIn("private func record(_ entry: Record, for id: String)", text)
+
+    def test_probe_material_uses_real_played_tracks(self):
+        service = (SOURCES / "Core" / "API" / "LXUserAPIService.swift").read_text(encoding="utf-8")
+        self.assertIn("sourceCheckProbeTrack(for:", service)
+        self.assertIn("LocalPlaylistStore.shared.recentTracks.first(where: belongs)", service)
+        self.assertIn("PlayerService.shared.queue.first(where: belongs)", service)
+
+    def test_batch_remove_is_single_pass(self):
+        store = STORE.read_text(encoding="utf-8")
+        self.assertIn("func remove(ids: Set<String>)", store)
+        self.assertIn("sources.removeAll { ids.contains($0.id) }", store)
+
+    def test_source_list_is_lazy_and_has_select_all(self):
+        text = MANAGER.read_text(encoding="utf-8")
+        self.assertIn("LazyVStack(spacing: 10)", text)
+        self.assertIn("isSelecting", text)
+        self.assertIn('allSourcesSelected ? "取消全选" : "全选"', text)
+        self.assertIn("lxStore.remove(ids: selectedSourceIDs)", text)
+        # DateFormatter must be shared, not rebuilt per row per render.
+        self.assertIn("private static let shortDateFormatter", text)
+        self.assertEqual(text.count("DateFormatter()"), 1,
+                         "只允许静态共享的那个 DateFormatter")
 
     def test_checks_use_the_isolated_context_entry_point(self):
         text = MONITOR.read_text(encoding="utf-8")
@@ -107,10 +160,10 @@ class SourceHealthMonitorTests(unittest.TestCase):
         for forbidden in ("NowPlayingManager", "CarPlay", "AVPlayer", "lockscreen"):
             self.assertNotIn(forbidden, text)
 
-    def test_version_is_bumped_to_2_1_6(self):
+    def test_version_is_bumped_to_2_1_7(self):
         text = XCCONFIG.read_text(encoding="utf-8")
-        self.assertIn("MARKETING_VERSION = 2.1.6", text)
-        self.assertIn("CURRENT_PROJECT_VERSION = 216", text)
+        self.assertIn("MARKETING_VERSION = 2.1.7", text)
+        self.assertIn("CURRENT_PROJECT_VERSION = 217", text)
 
 
 if __name__ == "__main__":

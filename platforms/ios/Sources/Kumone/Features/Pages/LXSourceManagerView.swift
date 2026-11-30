@@ -22,17 +22,70 @@ struct LXSourceManagerView: View {
     @State private var sourceCheckResults: [String: LXUserAPIService.SourceCheckResult] = [:]
     @State private var expandedSourceIDs: Set<String> = []
     @StateObject private var healthMonitor = LXSourceHealthMonitor.shared
+    /// Batch-delete selection. Entering this mode turns row taps into
+    /// checkboxes so 70+ unwanted sources can be removed in one pass.
+    @State private var isSelecting = false
+    @State private var selectedSourceIDs: Set<String> = []
+    @State private var isConfirmingBatchDelete = false
 
     var body: some View {
         content
-        .navigationTitle("LX 音源")
+        .navigationTitle(isSelecting ? "已选 \(selectedSourceIDs.count) 个" : "LX 音源")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("完成") { dismiss() }
+                Button(isSelecting ? "取消" : "完成") {
+                    if isSelecting {
+                        exitSelection()
+                    } else {
+                        dismiss()
+                    }
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                if isSelecting {
+                    Button(allSourcesSelected ? "取消全选" : "全选") {
+                        if allSourcesSelected {
+                            selectedSourceIDs.removeAll()
+                        } else {
+                            selectedSourceIDs = Set(lxStore.sources.map(\.id))
+                        }
+                    }
+                    .disabled(lxStore.sources.isEmpty)
+                } else if !lxStore.sources.isEmpty {
+                    Button("选择") { isSelecting = true }
+                }
+            }
+            ToolbarItem(placement: .bottomBar) {
+                if isSelecting {
+                    Button(role: .destructive) {
+                        isConfirmingBatchDelete = true
+                    } label: {
+                        Label("删除所选（\(selectedSourceIDs.count)）", systemImage: "trash")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(selectedSourceIDs.isEmpty)
+                }
             }
         }
-        .onDisappear(perform: cancelSourceCheck)
+        .onAppear { healthMonitor.isSourceManagerVisible = true }
+        .onDisappear {
+            healthMonitor.isSourceManagerVisible = false
+            cancelSourceCheck()
+        }
+        .confirmationDialog(
+            "删除所选的 \(selectedSourceIDs.count) 个音源？",
+            isPresented: $isConfirmingBatchDelete,
+            titleVisibility: .visible
+        ) {
+            Button("删除 \(selectedSourceIDs.count) 个音源", role: .destructive) {
+                lxStore.remove(ids: selectedSourceIDs)
+                exitSelection()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("删除后如需恢复，需要重新导入音源脚本。此操作不可撤销。")
+        }
         .fileExporter(
             isPresented: $isExportingSource,
             document: sourceExportDocument,
@@ -90,6 +143,15 @@ struct LXSourceManagerView: View {
         } message: {
             Text(sourceToDelete?.name ?? "")
         }
+    }
+
+    private var allSourcesSelected: Bool {
+        !lxStore.sources.isEmpty && selectedSourceIDs.count == lxStore.sources.count
+    }
+
+    private func exitSelection() {
+        isSelecting = false
+        selectedSourceIDs.removeAll()
     }
 
     private var content: some View {
@@ -175,14 +237,20 @@ struct LXSourceManagerView: View {
     }
 
     private static func summaryText(for summary: LXSourceHealthMonitor.Summary) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MM-dd HH:mm"
-        var text = "上次体检 \(formatter.string(from: summary.checkedAt))：可用 \(summary.availableCount)"
+        var text = "上次体检 \(Self.shortDateFormatter.string(from: summary.checkedAt))：可用 \(summary.availableCount)"
         if summary.failedCount > 0 { text += " · 失败 \(summary.failedCount)" }
         if summary.skippedCount > 0 { text += " · 跳过 \(summary.skippedCount)" }
         if summary.adjustedCount > 0 { text += " · 已调整 \(summary.adjustedCount)" }
         return text
     }
+
+    /// Shared formatter: creating one per row per render was measurable with
+    /// 70+ rows, because DateFormatter construction is expensive.
+    private static let shortDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter
+    }()
 
     private var managerHeader: some View {
         HStack(spacing: 14) {
@@ -219,7 +287,11 @@ struct LXSourceManagerView: View {
                 if lxStore.sources.isEmpty {
                     emptySourceView
                 } else {
-                    VStack(spacing: 10) {
+                    // 70+ sources are common here. A plain VStack built every
+                    // row (Toggle, Menu, Link, badges) up front, which is what
+                    // made scrolling stutter; LazyVStack only realises what is
+                    // on screen.
+                    LazyVStack(spacing: 10) {
                         ForEach(lxStore.sources) { source in
                             modernSourceRow(source)
                         }
@@ -416,17 +488,28 @@ struct LXSourceManagerView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 Button {
-                    lxStore.select(source.id)
+                    if isSelecting {
+                        toggleSelection(source.id)
+                    } else {
+                        lxStore.select(source.id)
+                    }
                 } label: {
-                    Image(systemName: lxStore.selectedID == source.id
-                          ? "checkmark.circle.fill" : "circle")
+                    Image(systemName: isSelecting
+                          ? (selectedSourceIDs.contains(source.id)
+                             ? "checkmark.circle.fill" : "circle")
+                          : (lxStore.selectedID == source.id
+                             ? "checkmark.circle.fill" : "circle"))
                         .font(.system(size: 28))
-                        .foregroundStyle(lxStore.selectedID == source.id ? Theme.accent : .secondary)
+                        .foregroundStyle(rowLeadingTint(for: source))
                         .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("选择音源 \(source.name)")
-                .accessibilityValue(lxStore.selectedID == source.id ? "当前音源" : "未选择")
+                .accessibilityLabel(isSelecting
+                                    ? "选择 \(source.name)"
+                                    : "选择音源 \(source.name)")
+                .accessibilityValue(isSelecting
+                                    ? (selectedSourceIDs.contains(source.id) ? "已选中" : "未选中")
+                                    : (lxStore.selectedID == source.id ? "当前音源" : "未选择"))
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
@@ -458,43 +541,45 @@ struct LXSourceManagerView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Button {
-                    checkSource(source)
-                } label: {
-                    if testingSourceID == source.id {
-                        ProgressView()
-                            .frame(width: 44, height: 44)
-                    } else {
-                        Image(systemName: "checkmark.shield")
+                if !isSelecting {
+                    Button {
+                        checkSource(source)
+                    } label: {
+                        if testingSourceID == source.id {
+                            ProgressView()
+                                .frame(width: 44, height: 44)
+                        } else {
+                            Image(systemName: "checkmark.shield")
+                                .font(.body.weight(.semibold))
+                                .frame(width: 44, height: 44)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(testingSourceID != nil)
+                    .accessibilityLabel("测试音源 \(source.name)")
+
+                    Menu {
+                        Button {
+                            exportSource(source)
+                        } label: {
+                            Label("导出音源脚本", systemImage: "square.and.arrow.up")
+                        }
+                        Button(role: .destructive) {
+                            sourceToDelete = source
+                        } label: {
+                            Label("删除音源", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
                             .font(.body.weight(.semibold))
                             .frame(width: 44, height: 44)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("更多 \(source.name) 操作")
                 }
-                .buttonStyle(.plain)
-                .disabled(testingSourceID != nil)
-                .accessibilityLabel("测试音源 \(source.name)")
-
-                Menu {
-                    Button {
-                        exportSource(source)
-                    } label: {
-                        Label("导出音源脚本", systemImage: "square.and.arrow.up")
-                    }
-                    Button(role: .destructive) {
-                        sourceToDelete = source
-                    } label: {
-                        Label("删除音源", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 44, height: 44)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("更多 \(source.name) 操作")
             }
 
-            if !source.description.isEmpty {
+            if !source.description.isEmpty, !isSelecting {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(source.description)
                         .font(.body)
@@ -550,50 +635,91 @@ struct LXSourceManagerView: View {
                 .padding(.leading, 54)
             }
 
-            HStack(spacing: 14) {
-                Toggle(
-                    "启用备用播放",
-                    isOn: Binding(
-                        get: { lxStore.isEnabled(source.id) },
-                        set: { lxStore.setEnabled(source.id, enabled: $0) }
+            if !isSelecting {
+                HStack(spacing: 14) {
+                    Toggle(
+                        "启用备用播放",
+                        isOn: Binding(
+                            get: { lxStore.isEnabled(source.id) },
+                            set: { lxStore.setEnabled(source.id, enabled: $0) }
+                        )
                     )
-                )
-                .font(.caption)
-                .tint(Theme.accent)
-                .accessibilityLabel("启用 \(source.name) 作为备用音源")
+                    .font(.caption)
+                    .tint(Theme.accent)
+                    .accessibilityLabel("启用 \(source.name) 作为备用音源")
 
-                Spacer(minLength: 0)
+                    Spacer(minLength: 0)
 
-                if let sourceURL = source.sourceURL, let url = URL(string: sourceURL) {
-                    Link(destination: url) {
-                        Label("在线链接", systemImage: "link")
-                            .font(.caption)
-                    }
-                } else if !source.homepage.isEmpty, let url = URL(string: source.homepage) {
-                    Link(destination: url) {
-                        Label("主页", systemImage: "link")
-                            .font(.caption)
+                    if let sourceURL = source.sourceURL, let url = URL(string: sourceURL) {
+                        Link(destination: url) {
+                            Label("在线链接", systemImage: "link")
+                                .font(.caption)
+                        }
+                    } else if !source.homepage.isEmpty, let url = URL(string: source.homepage) {
+                        Link(destination: url) {
+                            Label("主页", systemImage: "link")
+                                .font(.caption)
+                        }
                     }
                 }
+                .padding(.leading, 54)
             }
-            .padding(.leading, 54)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        // Only attached while selecting: a permanent row tap gesture would
+        // compete with the row's own Toggle / Menu / Link for the touch.
+        .onTapGesture(enabled: isSelecting) {
+            toggleSelection(source.id)
         }
         .padding(10)
         .background(
-            lxStore.selectedID == source.id
-                ? Theme.accent.opacity(0.10)
-                : Color.primary.opacity(0.045),
+            rowBackground(for: source),
             in: RoundedRectangle(cornerRadius: 18, style: .continuous)
         )
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(
-                    lxStore.selectedID == source.id
-                        ? Theme.accent.opacity(0.35)
-                        : Color.primary.opacity(0.06),
+                    rowStroke(for: source),
                     lineWidth: 1
                 )
         }
+    }
+
+    private func toggleSelection(_ id: String) {
+        if selectedSourceIDs.contains(id) {
+            selectedSourceIDs.remove(id)
+        } else {
+            selectedSourceIDs.insert(id)
+        }
+    }
+
+    private func rowLeadingTint(for source: LXSourceStore.Source) -> Color {
+        if isSelecting {
+            return selectedSourceIDs.contains(source.id) ? Theme.accent : .secondary
+        }
+        return lxStore.selectedID == source.id ? Theme.accent : .secondary
+    }
+
+    private func rowBackground(for source: LXSourceStore.Source) -> Color {
+        if isSelecting {
+            return selectedSourceIDs.contains(source.id)
+                ? Theme.accent.opacity(0.10)
+                : Color.primary.opacity(0.045)
+        }
+        return lxStore.selectedID == source.id
+            ? Theme.accent.opacity(0.10)
+            : Color.primary.opacity(0.045)
+    }
+
+    private func rowStroke(for source: LXSourceStore.Source) -> Color {
+        if isSelecting {
+            return selectedSourceIDs.contains(source.id)
+                ? Theme.accent.opacity(0.35)
+                : Color.primary.opacity(0.06)
+        }
+        return lxStore.selectedID == source.id
+            ? Theme.accent.opacity(0.35)
+            : Color.primary.opacity(0.06)
     }
 
     @ViewBuilder
@@ -873,11 +999,9 @@ struct LXSourceManagerView: View {
     }
 
     private func healthStatusText(for record: LXSourceHealthMonitor.Record) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MM-dd HH:mm"
-        var text = "\(record.message)（\(formatter.string(from: record.checkedAt))"
+        var text = "\(record.message)（\(Self.shortDateFormatter.string(from: record.checkedAt))"
         if record.consecutiveFailures > 1 {
-            text += "，连续失败 \(record.consecutiveFailures)"
+            text += "，连续失败 \(record.consecutiveFailures) 天"
         }
         text += "）"
         if record.demoted { text += " 已移到最后" }
@@ -982,5 +1106,20 @@ private struct LXSourceDocumentPicker: UIViewControllerRepresentable {
         }
     }
 
+}
+
+extension View {
+    /// Attaches `action` as a tap gesture only while `condition` is true.
+    /// Used by the source manager so the row-level tap that drives batch
+    /// selection exists solely in selection mode, leaving the row's own
+    /// Toggle / Menu / Link untouched the rest of the time.
+    @ViewBuilder
+    func onTapGesture(enabled condition: Bool, perform action: @escaping () -> Void) -> some View {
+        if condition {
+            self.onTapGesture(perform: action)
+        } else {
+            self
+        }
+    }
 }
 #endif

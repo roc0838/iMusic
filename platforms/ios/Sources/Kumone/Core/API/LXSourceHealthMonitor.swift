@@ -54,6 +54,13 @@ public final class LXSourceHealthMonitor: ObservableObject {
         var demoted: Bool
         var disabled: Bool
         var trigger: String
+        /// Day key ("yyyy-MM-dd") of the last counted failure. Consecutive
+        /// failures are counted per calendar day: 2.1.6 counted per run, and a
+        /// foreground loop (12:47 auto → 12:52 manual → 12:54 auto) turned
+        /// three runs in ten minutes into "3 consecutive failures" and
+        /// auto-disabled four sources the user never asked to remove.
+        /// Optional so records written by 2.1.6 still decode.
+        var lastFailureDay: String? = nil
 
         var isAvailable: Bool { status == .available }
     }
@@ -74,6 +81,12 @@ public final class LXSourceHealthMonitor: ObservableObject {
     @Published private(set) var isRunning = false
     @Published private(set) var progressText = ""
 
+    /// Set by the source manager page. While it is on screen the automatic
+    /// sweep stays away: loading 70+ JavaScript contexts on the main thread
+    /// is exactly what made scrolling that page stutter, and starting a run
+    /// the moment the page opens looked like "it checks every time I open it".
+    var isSourceManagerVisible = false
+
     // MARK: Settings (persisted, user-visible switches)
 
     @Published var autoCheckEnabled: Bool {
@@ -93,6 +106,10 @@ public final class LXSourceHealthMonitor: ObservableObject {
 
     private static let recordsKey = "lx.health.records"
     private static let summaryKey = "lx.health.lastSummary"
+    /// Written when a run starts, so an interrupted sweep (cancelled, budget
+    /// cut, app killed) is not repeated on the next foreground. Without it a
+    /// run that never reached its summary re-armed itself every time.
+    private static let attemptKey = "lx.health.lastAttemptAt"
 
     /// The manual button is allowed a generous ceiling; the background window
     /// gets a small one because iOS expires BGAppRefreshTask quickly (~30 s).
@@ -114,6 +131,42 @@ public final class LXSourceHealthMonitor: ObservableObject {
         if let data = defaults.data(forKey: Self.summaryKey),
            let decoded = try? JSONDecoder().decode(Summary.self, from: data) {
             lastSummary = decoded
+        }
+        Self.repairSameDayAutoDisablesIfNeeded(records: &records)
+        persist()
+    }
+
+    /// 2.1.6 counted consecutive failures per *run*. A trigger bug ran the
+    /// sweep three times in ten minutes, which looked like "3 consecutive
+    /// failures" and auto-disabled four healthy sources. Repair once on
+    /// upgrade: any source that was auto-disabled is re-enabled and its
+    /// counter reset. 2.1.6 shipped hours before this build, so every such
+    /// record came from that bug.
+    private static func repairSameDayAutoDisablesIfNeeded(records: inout [String: Record]) {
+        let flagKey = "lx.health.repairedSameDayDisables.v1"
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: flagKey) else { return }
+        defaults.set(true, forKey: flagKey)
+
+        let store = LXSourceStore.shared
+        var repaired = 0
+        for (id, entry) in records where entry.disabled {
+            var updated = entry
+            updated.disabled = false
+            updated.consecutiveFailures = 0
+            updated.lastFailureDay = nil
+            updated.message = "已恢复（旧版误禁用）"
+            records[id] = updated
+            if store.sources.contains(where: { $0.id == id }), !store.isEnabled(id) {
+                store.setEnabled(id, enabled: true)
+            }
+            repaired += 1
+        }
+        if repaired > 0 {
+            DiagnosticLogger.shared.warning(
+                "音源自动体检: 已恢复 \(repaired) 个被旧版误禁用的音源",
+                category: "plugin"
+            )
         }
     }
 
@@ -138,16 +191,38 @@ public final class LXSourceHealthMonitor: ObservableObject {
         return max(15 * 60, next.timeIntervalSince(date))
     }
 
-    /// True when the daily check has not run since the most recent 03:00.
+    /// True when no check has finished since the most recent 03:00.
+    ///
+    /// 2.1.6 keyed this on `trigger == "auto"`, so a manual run left the
+    /// summary marked "manual", the next foreground looked due again, and the
+    /// app re-ran the whole 71-source sweep every time the page was opened
+    /// (12:47 auto → 12:52 manual → 12:54 auto in the device log). Any
+    /// completed run today now satisfies the daily check, and an *attempted*
+    /// run also suppresses a retry until the next anchor.
     func isDueForDailyCheck(now: Date = Date()) -> Bool {
         guard autoCheckEnabled else { return false }
-        guard let last = lastSummary, last.trigger == "auto" else { return true }
-        return last.checkedAt < Self.lastAnchor(after: now)
+        let anchor = Self.lastAnchor(after: now)
+        if let last = lastSummary, last.checkedAt >= anchor { return false }
+        if let attempted = Self.lastAttemptAt, attempted >= anchor { return false }
+        return true
+    }
+
+    private static var lastAttemptAt: Date? {
+        get { UserDefaults.standard.object(forKey: attemptKey) as? Date }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(newValue, forKey: attemptKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: attemptKey)
+            }
+        }
     }
 
     /// Entry point for the foreground catch-up and the background window.
-    /// Runs only when the daily check is due, never concurrently.
+    /// Runs only when the daily check is due, never concurrently, and never
+    /// while the source manager is on screen (that page must stay scrollable).
     public func runIfDue(trigger: String = "auto", budget: TimeInterval? = nil) async {
+        guard !isSourceManagerVisible else { return }
         guard isDueForDailyCheck() else { return }
         await runHealthCheck(trigger: trigger, budget: budget ?? backgroundTotalBudget)
     }
@@ -163,6 +238,7 @@ public final class LXSourceHealthMonitor: ObservableObject {
         guard !sources.isEmpty else { return }
 
         isRunning = true
+        Self.lastAttemptAt = Date()
         let totalBudget = budget ?? manualTotalBudget
         let startedAt = Date()
         DiagnosticLogger.shared.info(
@@ -175,24 +251,26 @@ public final class LXSourceHealthMonitor: ObservableObject {
         var skippedCount = 0
         var adjustedCount = 0
         var failedIDs: [String] = []
+        // Mutating the @Published dictionary once per source re-evaluated the
+        // whole 71-row source manager 71 times per sweep. Results are staged
+        // here and published once at the end; progressText carries the live
+        // feedback (and is itself throttled below).
+        var stagedRecords = records
 
         for (index, source) in sources.enumerated() {
             let elapsed = Date().timeIntervalSince(startedAt)
             if elapsed >= totalBudget {
                 for rest in sources.dropFirst(index) {
                     skippedCount += 1
-                    record(
-                        Record(
-                            status: .skipped,
-                            message: "预算用尽，未检测",
-                            detail: nil,
-                            checkedAt: Date(),
-                            consecutiveFailures: records[rest.id]?.consecutiveFailures ?? 0,
-                            demoted: false,
-                            disabled: false,
-                            trigger: trigger
-                        ),
-                        for: rest.id
+                    stagedRecords[rest.id] = Record(
+                        status: .skipped,
+                        message: "预算用尽，未检测",
+                        detail: nil,
+                        checkedAt: Date(),
+                        consecutiveFailures: stagedRecords[rest.id]?.consecutiveFailures ?? 0,
+                        demoted: false,
+                        disabled: false,
+                        trigger: trigger
                     )
                 }
                 DiagnosticLogger.shared.warning(
@@ -202,7 +280,23 @@ public final class LXSourceHealthMonitor: ObservableObject {
                 break
             }
 
-            progressText = "正在检测 \(index + 1)/\(sources.count)：\(source.name)"
+            // A sweep loads one JavaScript context per source on the main
+            // thread. If the user opens the source manager mid-run, stop
+            // instead of fighting their scrolling; the manual button remains
+            // available and the unfinished sources are simply not counted.
+            if trigger != "manual", isSourceManagerVisible {
+                DiagnosticLogger.shared.info(
+                    "音源自动体检让位：音源页已打开，已检 \(index)/\(sources.count)，剩余不计数",
+                    category: "plugin"
+                )
+                break
+            }
+
+            // Throttled: updating this every source also re-rendered the page
+            // 71 times during a sweep.
+            if index % 3 == 0 {
+                progressText = "正在检测 \(index + 1)/\(sources.count)：\(source.name)"
+            }
             let result = await checkWithTimeout(source)
 
             switch result?.status {
@@ -216,27 +310,46 @@ public final class LXSourceHealthMonitor: ObservableObject {
             }
 
             if let result {
-                let previousFailures = records[source.id]?.consecutiveFailures ?? 0
-                let consecutiveFailures = result.status == .unavailable ? previousFailures + 1 : 0
-                record(
-                    Record(
-                        status: Status(result.status),
-                        message: result.message,
-                        detail: Self.truncated(result.detail),
-                        checkedAt: Date(),
-                        consecutiveFailures: consecutiveFailures,
-                        demoted: false,
-                        disabled: false,
-                        trigger: trigger
-                    ),
-                    for: source.id
+                // Consecutive failures are counted once per calendar day, not
+                // once per run. 2.1.6 counted per run, so three sweeps inside
+                // ten minutes (the trigger bug above) looked like three bad
+                // days and auto-disabled sources that were fine.
+                let previous = stagedRecords[source.id]
+                let today = Self.dayKey(Date())
+                var consecutiveFailures = previous?.consecutiveFailures ?? 0
+                switch result.status {
+                case .unavailable:
+                    if previous?.lastFailureDay != today {
+                        consecutiveFailures += 1
+                    }
+                case .available:
+                    consecutiveFailures = 0
+                case .requiresTrack:
+                    // "Could not verify" is not evidence of health. Keep the
+                    // counter as-is instead of clearing yesterday's failures.
+                    break
+                }
+                stagedRecords[source.id] = Record(
+                    status: Status(result.status),
+                    message: result.message,
+                    detail: Self.truncated(result.detail),
+                    checkedAt: Date(),
+                    consecutiveFailures: consecutiveFailures,
+                    demoted: false,
+                    disabled: false,
+                    trigger: trigger,
+                    lastFailureDay: result.status == .unavailable
+                        ? today
+                        : previous?.lastFailureDay
                 )
                 DiagnosticLogger.shared.info(
-                    "音源自动体检 \(source.name) → \(result.message)（连续失败 \(consecutiveFailures)）",
+                    "音源自动体检 \(source.name) → \(result.message)（连续失败 \(consecutiveFailures) 天）",
                     category: "plugin"
                 )
             }
         }
+
+        records = stagedRecords
 
         if autoDemoteEnabled || autoDisableEnabled {
             adjustedCount = applyAutoAdjustments(failedIDs: failedIDs)
@@ -333,10 +446,6 @@ public final class LXSourceHealthMonitor: ObservableObject {
         return result
     }
 
-    private func record(_ entry: Record, for id: String) {
-        records[id] = entry
-    }
-
     private func persist() {
         let defaults = UserDefaults.standard
         if let data = try? JSONEncoder().encode(records) {
@@ -351,6 +460,15 @@ public final class LXSourceHealthMonitor: ObservableObject {
     private static func truncated(_ text: String?, limit: Int = 220) -> String? {
         guard let text, !text.isEmpty else { return nil }
         return text.count > limit ? String(text.prefix(limit)) + "…" : text
+    }
+
+    /// Local calendar day key used to count failures once per day. Local time
+    /// (not UTC) matches the 03:00 anchor the user thinks in.
+    static func dayKey(_ date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 }
 #endif

@@ -1187,10 +1187,7 @@ final class LXUserAPIService: ObservableObject {
             }
             let platformName = LXCatalogPlatform.displayName(for: platform)
             let attemptStartedAt = Date()
-            let currentTrack = PlayerService.shared.currentTrack
-            let track = currentTrack.flatMap {
-                canonicalPlatform($0.source ?? $0.sourceMetadata["source"]) == platform ? $0 : nil
-            } ?? Self.sourceCheckTrack(for: platform)
+            let track = sourceCheckProbeTrack(for: platform)
             guard let track else {
                 requiresTrackPlatforms.append(platformName)
                 DiagnosticLogger.shared.info(
@@ -1245,12 +1242,14 @@ final class LXUserAPIService: ObservableObject {
 
         if !requiresTrackPlatforms.isEmpty {
             let attemptedDetail = failures.isEmpty ? nil : "已尝试的平台：\(failures.joined(separator: "；"))。"
-            let trackDetail = "请先播放一首来自 \(requiresTrackPlatforms.joined(separator: "、")) 的歌曲，再重新检测。"
+            let trackDetail = requiresTrackPlatforms.count == supportedPlatforms.count
+                ? "播放过 \(requiresTrackPlatforms.joined(separator: "、")) 的歌曲后会自动用它检测。"
+                : "其余平台（\(requiresTrackPlatforms.joined(separator: "、"))）播放过一次对应平台的歌曲后即可检测。"
             DiagnosticLogger.shared.info(
-                "音源体检完成：需要该平台歌曲才能确认（耗时 \(Self.milliseconds(since: startedAt)) ms）",
+                "音源体检完成：部分平台缺测试歌曲（耗时 \(Self.milliseconds(since: startedAt)) ms）",
                 category: "plugin")
             return SourceCheckResult(status: .requiresTrack,
-                                     message: "需要该平台歌曲才能确认",
+                                     message: "未验证（缺该平台歌曲）",
                                      detail: [attemptedDetail, trackDetail].compactMap { $0 }.joined())
         }
 
@@ -2190,6 +2189,37 @@ final class LXUserAPIService: ObservableObject {
                 "copyrightId": "186016",
             ]
         )
+    }
+
+    /// Picks probe material for one platform's health check.
+    ///
+    /// 2.1.6 only had a bundled test track for `wy`, so every other platform
+    /// was skipped unless that exact platform was playing at the moment —
+    /// which is why 45–50 of 66 enabled sources reported "需要该平台歌曲才能
+    /// 确认" in the device log. Real tracks the user already played carry
+    /// valid per-platform ids (songmid/hash/copyrightId), so they are safe
+    /// probe material and need no invented metadata:
+    ///   1. the current track, when it belongs to this platform;
+    ///   2. any recent play from this platform (LocalPlaylistStore keeps 100);
+    ///   3. any track in the playback queue from this platform;
+    ///   4. the bundled `wy` test track as a last resort.
+    /// A platform with none of those is still reported as "requires track"
+    /// instead of being probed with fabricated ids, which would mark healthy
+    /// sources as unavailable and wrongly demote them.
+    private func sourceCheckProbeTrack(for platform: String) -> Track? {
+        func belongs(_ track: Track) -> Bool {
+            canonicalPlatform(track.source ?? track.sourceMetadata["source"]) == platform
+        }
+        if let current = PlayerService.shared.currentTrack, belongs(current) {
+            return current
+        }
+        if let recent = LocalPlaylistStore.shared.recentTracks.first(where: belongs) {
+            return recent
+        }
+        if let queued = PlayerService.shared.queue.first(where: belongs) {
+            return queued
+        }
+        return Self.sourceCheckTrack(for: platform)
     }
 
     // Canonical LX quality tokens, ordered from lowest to highest. Source-specific
